@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Face Attendance (Hosted)</title>
+
+  <script defer src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+
+  <style>
+    body{font-family:system-ui;margin:0;background:#f6f7fb}
+    .wrap{max-width:980px;margin:0 auto;padding:16px}
+    .card{background:#fff;border:1px solid #e7e7ee;border-radius:16px;padding:14px;box-shadow:0 6px 18px rgba(0,0,0,.06)}
+    .grid{display:grid;gap:14px}
+    @media(min-width:900px){.grid{grid-template-columns:1.15fr .85fr}}
+    .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+    button{padding:10px 12px;border-radius:12px;border:none;background:#4f46e5;color:#fff;font-weight:700;cursor:pointer}
+    button.ghost{background:#eef2ff;color:#3730a3}
+    .status{margin-top:10px;padding:10px 12px;border-radius:12px;background:#f3f4f6}
+    .ok{background:#ecfdf5;color:#065f46}
+    .bad{background:#fef2f2;color:#991b1b}
+    video{width:100%;border-radius:16px;background:#000}
+    .muted{color:#6b7280;font-size:13px}
+    input{padding:10px 12px;border-radius:12px;border:1px solid #ddd;font-size:14px;width:100%}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="row" style="justify-content:space-between;margin-bottom:12px">
+    <div>
+      <div style="font-size:20px;font-weight:900">Face Attendance (Hosted)</div>
+      <div class="muted">สแกนสด (getUserMedia) + บันทึกลง Google Sheet ผ่าน Apps Script API</div>
+    </div>
+    <div id="meta" class="muted">นักเรียน: -</div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="row">
+        <button onclick="startCamera()">เริ่มกล้อง</button>
+        <button class="ghost" onclick="scanOnce()">สแกน 1 ครั้ง</button>
+        <button class="ghost" onclick="toggleAuto()">สแกนอัตโนมัติ</button>
+        <span class="muted" id="autoState">Auto: OFF</span>
+      </div>
+
+      <div class="muted" style="margin:8px 0 10px">
+        แนะนำ: เปิดใน Chrome/Edge และเป็นแท็บปกติ (ไม่ใช่ใน LINE/Facebook in-app browser)
+      </div>
+
+      <video id="video" autoplay playsinline muted></video>
+      <div id="st" class="status">สถานะ: -</div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:900;margin-bottom:8px">Enroll (ลงทะเบียนใบหน้า)</div>
+      <div class="muted">กรอกข้อมูล → เปิดกล้อง → กด “Enroll” (บันทึก descriptor ลงชีต STUDENTS)</div>
+
+      <div class="row" style="margin-top:10px">
+        <input id="sid" placeholder="รหัสนักเรียน">
+        <input id="sname" placeholder="ชื่อ-สกุล">
+        <input id="sclass" placeholder="ชั้น/ห้อง เช่น ม.2/1">
+      </div>
+
+      <div class="row" style="margin-top:10px">
+        <button onclick="enroll()">Enroll</button>
+        <button class="ghost" onclick="reloadStudents()">โหลดรายชื่อใหม่</button>
+      </div>
+
+      <div id="last" class="status" style="margin-top:10px">ผลล่าสุด: -</div>
+    </div>
+  </div>
+</div>
+
+<script>
+  // ✅ 1) ใส่ URL WebApp Apps Script (ลงท้าย /exec)
+  const API_URL = 'PUT_YOUR_APPS_SCRIPT_WEBAPP_EXEC_URL_HERE';
+
+  // ✅ 2) ใส่ URL โฟลเดอร์ models ใน GitHub Pages
+  // ตัวอย่าง: https://<user>.github.io/face-attendance/models
+  const MODEL_URL = 'PUT_YOUR_GITHUB_PAGES_MODELS_URL_HERE';
+
+  let stream=null, students=[], cfg={FACE_THRESHOLD:0.5};
+  let autoTimer=null, autoOn=false;
+
+  const el = (id)=>document.getElementById(id);
+  const st = (msg, cls='')=>{
+    const b = el('st');
+    b.className = 'status ' + (cls||'');
+    b.textContent = 'สถานะ: ' + msg;
+  };
+  const last = (msg, cls='')=>{
+    const b = el('last');
+    b.className = 'status ' + (cls||'');
+    b.innerHTML = 'ผลล่าสุด: ' + msg;
+  };
+
+  // ---- JSONP (กัน CORS) สำหรับ doGet ----
+  function jsonp(url){
+    return new Promise((resolve,reject)=>{
+      const cb = 'cb_' + Math.random().toString(36).slice(2);
+      window[cb] = (data)=>{ delete window[cb]; script.remove(); resolve(data); };
+      const script = document.createElement('script');
+      script.src = url + (url.includes('?')?'&':'?') + 'callback=' + cb;
+      script.onerror = ()=>{ delete window[cb]; script.remove(); reject(new Error('JSONP failed')); };
+      document.body.appendChild(script);
+    });
+  }
+
+  async function loadModels(){
+    if(!MODEL_URL || MODEL_URL.includes('PUT_YOUR')) throw new Error('MODEL_URL ยังไม่ถูกตั้งค่า');
+    await faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL);
+    await faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL);
+    await faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL);
+  }
+
+  async function boot(){
+    st('โหลด config...');
+    try{
+      const c = await jsonp(`${API_URL}?action=getConfig`);
+      if(c && c.ok) cfg = c;
+    }catch(_){}
+
+    st('โหลดโมเดล...');
+    await loadModels();
+
+    st('โหลดรายชื่อนักเรียน...');
+    await reloadStudents();
+
+    st('พร้อมใช้งาน ✅', 'ok');
+  }
+
+  async function startCamera(){
+    try{
+      if(!stream){
+        stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}, audio:false});
+        el('video').srcObject = stream;
+      }
+      await boot();
+    }catch(e){
+      st('เปิดกล้องไม่ได้: ' + e.message, 'bad');
+    }
+  }
+
+  async function reloadStudents(){
+    const res = await jsonp(`${API_URL}?action=listStudents`);
+    students = (res.ok && res.rows) ? res.rows : [];
+    el('meta').textContent = `นักเรียน: ${students.length}`;
+  }
+
+  function euclidean(a,b){
+    let s=0; for(let i=0;i<a.length;i++){ const d=a[i]-b[i]; s+=d*d; }
+    return Math.sqrt(s);
+  }
+
+  function bestMatch(query){
+    let best=null;
+    for(const s of students){
+      if(!s.descriptor_json) continue;
+      let d; try{ d=JSON.parse(s.descriptor_json); }catch(_){continue;}
+      if(!Array.isArray(d) || d.length!==query.length) continue;
+      const dist = euclidean(query,d);
+      if(!best || dist<best.distance) best={s, distance:dist};
+    }
+    if(!best) return null;
+
+    const th = Number(cfg.FACE_THRESHOLD||0.5);
+    if(best.distance<=th){
+      const confidence = Math.max(0, Math.min(1,(th-best.distance)/th));
+      return {...best, confidence};
+    }
+    return {...best, tooFar:true};
+  }
+
+  async function extractDescriptor(){
+    const video = el('video');
+    const det = await faceapi
+      .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({inputSize:224, scoreThreshold:0.5}))
+      .withFaceLandmarks()
+      .withFaceDescriptor();
+    if(!det) return null;
+    return Array.from(det.descriptor);
+  }
+
+  async function postJSON(payload){
+    // บางเบราว์เซอร์อ่าน response ไม่ได้เพราะ CORS แต่ "บันทึก" มักยังทำงาน
+    const r = await fetch(API_URL, {
+      method:'POST',
+      headers:{'Content-Type':'text/plain;charset=utf-8'},
+      body: JSON.stringify(payload)
+    });
+    try{ return await r.json(); }catch(_){ return { ok:true }; }
+  }
+
+  async function scanOnce(){
+    try{
+      if(!stream) await startCamera();
+      if(!students.length) await reloadStudents();
+
+      st('กำลังสแกน...');
+      const desc = await extractDescriptor();
+      if(!desc){ st('ไม่พบใบหน้า', 'bad'); last('ไม่พบใบหน้า', 'bad'); return; }
+
+      const m = bestMatch(desc);
+      if(!m){ st('ไม่มีข้อมูลนักเรียน', 'bad'); last('ยังไม่มีนักเรียนที่ลงทะเบียน', 'bad'); return; }
+      if(m.tooFar){
+        st('ไม่ตรงกับฐานข้อมูล', 'bad');
+        last(`ไม่ตรง (distance <b>${m.distance.toFixed(4)}</b>)`, 'bad');
+        return;
+      }
+
+      const payload = {
+        action:'recordAttendance',
+        timestamp: Date.now(),
+        student_id: m.s.student_id,
+        name: m.s.name,
+        class: m.s.class,
+        confidence: m.confidence,
+        distance: m.distance,
+        device: navigator.userAgent,
+        note: 'FACE_LIVE_HOSTED'
+      };
+
+      const out = await postJSON(payload);
+
+      st('เช็คชื่อแล้ว ✅', 'ok');
+      last(`✅ <b>${m.s.name}</b> (${m.s.student_id})<br>ชั้น: <b>${m.s.class}</b><br>distance: <b>${m.distance.toFixed(4)}</b> | conf: <b>${m.confidence.toFixed(2)}</b>`, 'ok');
+    }catch(e){
+      st('ผิดพลาด: ' + e.message, 'bad');
+    }
+  }
+
+  function toggleAuto(){
+    if(!autoOn){
+      autoOn=true; el('autoState').textContent='Auto: ON';
+      autoTimer = setInterval(()=>scanOnce(), 1800);
+    }else{
+      autoOn=false; el('autoState').textContent='Auto: OFF';
+      clearInterval(autoTimer); autoTimer=null;
+    }
+  }
+
+  async function enroll(){
+    try{
+      if(!stream) await startCamera();
+
+      const sid = el('sid').value.trim();
+      const sname = el('sname').value.trim();
+      const sclass = el('sclass').value.trim();
+      if(!sid || !sname || !sclass){ alert('กรอก รหัส/ชื่อ/ชั้น ให้ครบ'); return; }
+
+      st('กำลังจับใบหน้าเพื่อบันทึก...');
+      const desc = await extractDescriptor();
+      if(!desc){ st('ไม่พบใบหน้า', 'bad'); alert('ไม่พบใบหน้า ลองให้เห็นหน้าชัด'); return; }
+
+      // snapshot (optional)
+      const v = el('video');
+      const c = document.createElement('canvas');
+      c.width = v.videoWidth||640; c.height = v.videoHeight||480;
+      c.getContext('2d').drawImage(v,0,0,c.width,c.height);
+      const photo = c.toDataURL('image/png');
+
+      const payload = {
+        action:'upsertStudent',
+        student_id: sid,
+        name: sname,
+        class: sclass,
+        descriptor_json: JSON.stringify(desc),
+        photo_data_url: photo
+      };
+
+      const out = await postJSON(payload);
+
+      st('Enroll สำเร็จ ✅', 'ok');
+      last(`บันทึกแล้ว: <b>${sname}</b> (${sid})`, 'ok');
+      await reloadStudents();
+    }catch(e){
+      st('Enroll ผิดพลาด: ' + e.message, 'bad');
+    }
+  }
+</script>
+</body>
+</html>
